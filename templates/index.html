@@ -367,6 +367,18 @@ footer b{color:var(--gold-soft);}
           <label style="font-weight:600;color:var(--gold-light);">Maksimum Sayfa Sayısı (0 = Sınırsız)</label>
           <input type="number" id="sh_max_pages" value="10" min="0" placeholder="Örn: 10">
         </div>
+        <div class="field">
+          <div class="toggle-row">
+            <span style="font-weight:600;color:var(--gold-light);">Ofis / Ekibimiz Modu (x Danışman × y İlan)</span>
+            <label class="switch"><input type="checkbox" id="sh_office_team_mode"><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="field">
+          <div class="toggle-row">
+            <span style="font-weight:600;color:var(--gold-light);">Sadece İlan Linklerini Topla (Hızlı)</span>
+            <label class="switch"><input type="checkbox" id="sh_links_only"><span class="slider"></span></label>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -1000,6 +1012,8 @@ function startJob(jobType) {
     payload.prefer_uc = document.getElementById('sh_prefer_uc') ? document.getElementById('sh_prefer_uc').checked : true;
     payload.crawl_all = document.getElementById('sh_crawl_all') ? document.getElementById('sh_crawl_all').checked : true;
     payload.max_pages = document.getElementById('sh_max_pages') ? (parseInt(document.getElementById('sh_max_pages').value) || 10) : 10;
+    payload.office_team_mode = document.getElementById('sh_office_team_mode') ? document.getElementById('sh_office_team_mode').checked : false;
+    payload.links_only = document.getElementById('sh_links_only') ? document.getElementById('sh_links_only').checked : false;
     payload.ollama = "{{ default_ollama }}";
     payload.model = "{{ default_model }}";
     payload.gemini_api_key = document.getElementById('sh_gemini_api_key').value.trim();

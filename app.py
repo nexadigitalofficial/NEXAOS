@@ -6946,9 +6946,45 @@ def _run_pipeline(job: "Job"):
             out_html = job.dir / "ilan_detay_karti.html"
 
             single_id = detect_single_listing_id(p["url"])
-            is_single_mode = bool(p.get("is_single")) or bool(single_id)
+            is_office_team = bool(p.get("office_team_mode")) or ("/ekibimiz" in p["url"].lower())
+            is_single_mode = (not is_office_team) and (bool(p.get("is_single")) or bool(single_id))
 
-            if is_single_mode:
+            if is_office_team:
+                from nexa_office_crawler import crawl_office_ekibimiz
+                job.set_step(0)
+                max_pages = p.get("max_pages", 10)
+                _, summaries, office_report = crawl_office_ekibimiz(
+                    office_url=p["url"],
+                    out_dir=job.dir,
+                    psi_fetch_fn=_psi_api_fetch,
+                    extract_psi_summaries_fn=_extract_psi_summaries,
+                    selenium_store_fn=step1_pagespeed_store,
+                    extract_html_summaries_fn=step2_extract_summaries,
+                    wait_sec=p["ps_wait"],
+                    headless=p["headless"],
+                    max_pages_per_advisor=max_pages,
+                    delay_between_requests=min(max(float(p.get("delay", 1.0)), 0.5), 3.0),
+                    stop_event=job.stop_event,
+                )
+                if job.stop_event.is_set():
+                    raise _StoppedByUser()
+
+                job.set_step(1)
+                if not summaries:
+                    raise RuntimeError("Ofis /ekibimiz taramasında hiç ilan linki bulunamadı.")
+                if p.get("limit") and p["limit"] > 0:
+                    summaries = summaries[: p["limit"]]
+                    print(f"  ℹ Limit uygulandı: ilk {len(summaries)} ilan işlenecek.")
+
+                job.total_listings = len(summaries)
+                if p.get("links_only"):
+                    job.set_step(5)
+                    job.output_file = "office_links_report.html"
+                    print(f"  [SUCCESS] Sadece link modu tamamlandı: {len(summaries)} ilan -> office_links_report.html")
+                    job.status = "done"
+                    return
+
+            elif is_single_mode:
                 if not single_id:
                     single_id = detect_single_listing_id(p["url"]) or "single_listing"
                 job.set_step(0)
@@ -7409,6 +7445,10 @@ def _route_start():
             "cd_fallback": bool(data.get("cd_fallback", True)),
             "is_single": bool(data.get("is_single", False)),
             "prefer_uc": bool(data.get("prefer_uc", True)),
+            "crawl_all": bool(data.get("crawl_all", True)),
+            "max_pages": int(_num("max_pages", 10, float)),
+            "office_team_mode": bool(data.get("office_team_mode", False)) or ("/ekibimiz" in url.lower()),
+            "links_only": bool(data.get("links_only", False)),
             "gemini_api_key": (data.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")).strip(),
         }
     elif job_type == "cb":
@@ -7441,6 +7481,19 @@ def _route_start():
     t.start()
 
     return jsonify({"job_id": job_id})
+
+
+@app.route("/api/office-links/<job_id>")
+def _route_office_links(job_id):
+    """Return structured JSON of all x*y advisor listing links collected in an office crawl job."""
+    job = JOBS.get(job_id)
+    json_path = (job.dir / "office_team_listings.json") if job else (JOBS_DIR / job_id / "office_team_listings.json")
+    if not json_path.exists():
+        return jsonify({"error": "Ofis link raporu bulunamadı"}), 404
+    try:
+        return jsonify(json.loads(json_path.read_text(encoding="utf-8")))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/status/<job_id>")

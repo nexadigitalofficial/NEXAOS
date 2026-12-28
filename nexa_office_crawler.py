@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+========================================================================================
+NEXA OFFICE CRAWLER™ | Ofis /ekibimiz -> userId -> Sayfa 1..N -> x * y İlan Link Motoru
+========================================================================================
+Çalışma Akışı:
+  1. Kullanıcı ofis linkini girer:
+       https://coldwellbankervip.sahibinden.com/
+       veya https://coldwellbankervip.sahibinden.com/ekibimiz
+  2. Ofis linki `/ekibimiz` olarak normalize edilir ve Google PageSpeed Insights
+     JSON (gerekirse Selenium PageSpeed fallback) ile taranır.
+  3. JSON/HTML içinden tüm danışmanların `userId` linkleri çıkarılır (x danışman).
+  4. 1. danışmandan başlayarak her bir `userId` linki tekrar PageSpeed JSON ile taranır:
+       - Sayfa 1'deki ilan linkleri çıkarılır.
+       - Sayfa 2, 3, 4... (`pagingOffset=20, 40, 60...`) hem JSON/HTML içindeki
+         sayfalama linklerinden tespit edilir hem de ardışık sayfalama ile tüm
+         sayfalar taranır (yeni ilan kalmayınca durur).
+  5. Tüm danışmanların (x * y) tekilleştirilmiş ilan linkleri JSON, TXT ve HTML
+     raporu olarak kaydedilir ve NEXA.OS pipeline'ına ListingSummary listesi olarak döner.
+========================================================================================
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import json
+import re
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+def normalize_office_ekibimiz_url(office_url: str) -> Tuple[str, str]:
+    """
+    Herhangi bir Sahibinden ofis/mağaza URL'sinden ofis kökünü ve `/ekibimiz` URL'sini üretir.
+    Örn:
+      https://coldwellbankervip.sahibinden.com
+      -> ("https://coldwellbankervip.sahibinden.com", "https://coldwellbankervip.sahibinden.com/ekibimiz")
+    """
+    raw = (office_url or "").strip()
+    if not raw:
+        raise ValueError("Ofis URL'si boş olamaz.")
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        raw = "https://" + raw
+    parts = urllib.parse.urlsplit(raw)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    ekibimiz_url = f"{origin}/ekibimiz"
+    return origin, ekibimiz_url
+
+
+def build_advisor_paged_url(
+    advisor_url: str,
+    offset: int = 0,
+    default_sorting: str = "storeShowcase",
+) -> str:
+    """
+    Danışman `userId` URL'sini koruyarak `pagingOffset` parametresi ekler/günceller.
+    offset=0 iken temiz 1. sayfa URL'si döner; offset>=20 iken pagingOffset=20,40... ekler.
+    """
+    parts = urllib.parse.urlsplit(advisor_url)
+    qs = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+    if offset > 0:
+        qs["pagingOffset"] = [str(offset)]
+        if "sorting" not in qs and default_sorting:
+            qs["sorting"] = [default_sorting]
+    else:
+        qs.pop("pagingOffset", None)
+    new_query = urllib.parse.urlencode(qs, doseq=True)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path or "/", new_query, ""))
+
+
+def extract_userid_links_from_text(
+    text: str,
+    office_origin: str,
+) -> List[Dict[str, Any]]:
+    """
+    PageSpeed JSON veya HTML metninden tüm tekil `userId` danışman linklerini çıkarır.
+    HTML-escaped (&amp;userId=), JSON-escaped (\\u0026userId=) ve düz userId= kalıplarını yakalar.
+    """
+    if not text:
+        return []
+
+    origin = office_origin.rstrip("/")
+    # JSON unicode escape ve HTML entity temizliği
+    cleaned = text.replace("\\u0026", "&").replace("\\u003d", "=").replace("\\/", "/")
+    cleaned = html_lib.unescape(cleaned)
+
+    pattern = re.compile(r"(?:\?|&|&amp;)userId=([A-Za-z0-9_\-]{10,64})")
+    advisors: List[Dict[str, Any]] = []
+    seen = set()
+
+    for m in pattern.finditer(cleaned):
+        uid = m.group(1).strip()
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+
+        # Yakın çevreden ilan sayısı tahmini (opsiyonel bilgilendirme)
+        ctx_start = max(0, m.start() - 220)
+        ctx_end = min(len(cleaned), m.end() + 220)
+        ctx = cleaned[ctx_start:ctx_end]
+        m_cnt = re.search(r"(\d+)\s*[İiIı]lan[ıiIı]?\s*G[öo]ster", ctx)
+        expected_count = int(m_cnt.group(1)) if m_cnt else 0
+
+        advisors.append({
+            "user_id": uid,
+            "url": f"{origin}/?userId={uid}",
+            "expected_count": expected_count,
+        })
+
+    return advisors
+
+
+def extract_pagination_offsets_from_text(
+    text: str,
+    user_id: Optional[str] = None,
+    page_size: int = 20,
+) -> List[int]:
+    """
+    Danışman sayfasının PageSpeed JSON veya HTML çıktısından 2., 3., 4... sayfa linklerini
+    (`pagingOffset=20`, `pagingOffset=40`, vb.) ayıklar ve sıralı offset listesi döner.
+    """
+    if not text:
+        return []
+
+    cleaned = text.replace("\\u0026", "&").replace("\\u003d", "=").replace("\\/", "/")
+    cleaned = html_lib.unescape(cleaned)
+
+    offsets = set()
+
+    # 1) Doğrudan pagingOffset=<sayı> linkleri
+    for m in re.finditer(r"pagingOffset=(\d+)", cleaned):
+        try:
+            off = int(m.group(1))
+            if off > 0 and off <= 2000:
+                offsets.add(off)
+        except ValueError:
+            pass
+
+    # 2) Sayfa numarası linkleri (ör. ?userId=XXX&page=2 veya >2</a> sayfalama barı)
+    if user_id:
+        for m in re.finditer(
+            r"userId=" + re.escape(user_id) + r"[^\"'\s<>]{0,80}?pagingOffset=(\d+)",
+            cleaned,
+        ):
+            try:
+                off = int(m.group(1))
+                if off > 0 and off <= 2000:
+                    offsets.add(off)
+            except ValueError:
+                pass
+
+    # 3) Toplam ilan sayısı ipucu (ör. "37 ilan bulundu") -> eksik ara offsetleri doldur
+    m_total = re.search(r"(\d+)\s*(?:sonu[çc]|ilan\s+bulundu|adet\s+ilan)", cleaned, re.IGNORECASE)
+    if m_total:
+        try:
+            total_est = int(m_total.group(1))
+            if page_size < total_est <= 1000:
+                for off in range(page_size, total_est, page_size):
+                    offsets.add(off)
+        except ValueError:
+            pass
+
+    return sorted(offsets)
+
+
+def _render_office_links_html(report: Dict[str, Any], out_html: Path) -> Path:
+    """Toplanan x danışman * y ilan linklerini şık, kopyalanabilir HTML raporu olarak yazar."""
+    esc = html_lib.escape
+    rows_html = []
+    idx = 0
+    for adv in report.get("advisors", []):
+        uid = esc(adv.get("user_id", ""))
+        adv_url = esc(adv.get("url", ""))
+        pages_cnt = adv.get("pages_crawled", 0)
+        for item in adv.get("listings", []):
+            idx += 1
+            lid = esc(str(item.get("id", "")))
+            title = esc(str(item.get("title", "")))
+            url = esc(str(item.get("url", "")))
+            page_no = item.get("page", 1)
+            rows_html.append(
+                f"<tr>"
+                f"<td>{idx}</td>"
+                f"<td><a href='{adv_url}' target='_blank' class='mono'>{uid[:12]}…</a> <small>(S.{page_no}/{pages_cnt})</small></td>"
+                f"<td class='mono'>{lid}</td>"
+                f"<td>{title}</td>"
+                f"<td><a href='{url}' target='_blank' class='btn-link'>İlanı Aç ↗</a></td>"
+                f"</tr>"
+            )
+
+    all_urls_text = "\n".join(report.get("all_listing_urls", []))
+    html_doc = f"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NEXA.OS Ofis Ekibimiz İlan Linkleri ({report.get('total_listings', 0)} İlan)</title>
+  <style>
+    body {{ margin:0; padding:24px; background:#060a13; color:#f8fafc; font-family:Inter,system-ui,sans-serif; }}
+    .wrap {{ max-width:1200px; margin:0 auto; }}
+    .head {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; margin-bottom:20px; padding:20px; border-radius:16px; background:#0d1628; border:1px solid rgba(201,164,92,0.35); }}
+    h1 {{ margin:0; font-size:22px; color:#ead7ad; }}
+    .stats {{ display:flex; gap:16px; flex-wrap:wrap; font-size:13px; color:#cbd5e1; }}
+    .stats strong {{ color:#ead7ad; font-size:16px; }}
+    .btn {{ background:linear-gradient(135deg,#ead7ad,#c9a45c); color:#060a13; border:none; padding:10px 16px; border-radius:10px; font-weight:700; cursor:pointer; }}
+    .box {{ background:#0b1324; border:1px solid rgba(255,255,255,0.08); border-radius:14px; padding:14px; margin-bottom:18px; }}
+    textarea {{ width:100%; height:140px; background:#050811; color:#cbd5e1; border:1px solid rgba(201,164,92,0.28); border-radius:10px; padding:10px; font-family:monospace; font-size:12px; box-sizing:border-box; }}
+    table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+    th, td {{ padding:10px 12px; border-bottom:1px solid rgba(255,255,255,0.07); text-align:left; }}
+    th {{ color:#c9a45c; font-size:11.5px; text-transform:uppercase; letter-spacing:0.06em; }}
+    a {{ color:#ead7ad; text-decoration:none; }}
+    .btn-link {{ padding:4px 10px; border-radius:8px; background:rgba(201,164,92,0.16); border:1px solid rgba(201,164,92,0.4); font-size:12px; white-space:nowrap; }}
+    .mono {{ font-family:monospace; font-size:12px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div>
+        <h1>NEXA.OS — Ofis / Ekibimiz Tüm İlan Linkleri</h1>
+        <div class="stats">
+          <span>Ofis: <strong>{esc(report.get('ekibimiz_url', ''))}</strong></span>
+          <span>Danışman (x): <strong>{report.get('total_advisors', 0)}</strong></span>
+          <span>Toplam İlan (x×y): <strong>{report.get('total_listings', 0)}</strong></span>
+        </div>
+      </div>
+      <button class="btn" onclick="navigator.clipboard.writeText(document.getElementById('allUrls').value); this.textContent='Kopyalandı ✓'">Tüm Linkleri Kopyala</button>
+    </div>
+
+    <div class="box">
+      <div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Tüm Tekil İlan Linkleri ({report.get('total_listings', 0)} adet):</div>
+      <textarea id="allUrls" readonly>{esc(all_urls_text)}</textarea>
+    </div>
+
+    <div class="box" style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Danışman userId</th><th>İlan ID</th><th>Başlık</th><th>Link</th></tr>
+        </thead>
+        <tbody>
+          {''.join(rows_html) if rows_html else '<tr><td colspan="5" style="color:#94a3b8;">İlan linki bulunamadı.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>
+"""
+    out_html.write_text(html_doc, encoding="utf-8")
+    return out_html
+
+
+def crawl_office_ekibimiz(
+    office_url: str,
+    out_dir: Path,
+    psi_fetch_fn: Callable[[str, int], Optional[dict]],
+    extract_psi_summaries_fn: Callable[[dict], Dict[str, Any]],
+    selenium_store_fn: Optional[Callable[..., Path]] = None,
+    extract_html_summaries_fn: Optional[Callable[[Path], List[Any]]] = None,
+    wait_sec: int = 50,
+    headless: bool = True,
+    max_pages_per_advisor: int = 10,
+    max_advisors: int = 0,
+    delay_between_requests: float = 1.0,
+    stop_event=None,
+) -> Tuple[Path, List[Any], Dict[str, Any]]:
+    """
+    Ofis linki -> /ekibimiz (PageSpeed JSON) -> x adet userId -> her userId için
+    Sayfa 1, 2, 3... (PageSpeed JSON + sayfa link keşfi + pagingOffset) -> tüm x*y ilan linkleri.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    origin, ekibimiz_url = normalize_office_ekibimiz_url(office_url)
+
+    print("=" * 72)
+    print("  NEXA.OS OFİS / EKİBİMİZ TARAYICI (x Danışman × y İlan + Çoklu Sayfa)")
+    print("=" * 72)
+    print(f"  Ofis Kökü    : {origin}")
+    print(f"  Ekibimiz URL : {ekibimiz_url}")
+    print(f"  Maks Sayfa/D : {max_pages_per_advisor if max_pages_per_advisor > 0 else 'Sınırsız'}")
+
+    # ── FAZ 1: /ekibimiz -> PageSpeed JSON -> userId Linklerini Çıkar ─────────
+    print("\n[FAZ 1] /ekibimiz sayfası PageSpeed ile taranıyor...")
+    advisors: List[Dict[str, Any]] = []
+
+    ekib_psi = psi_fetch_fn(ekibimiz_url, max(wait_sec, 60))
+    if ekib_psi and isinstance(ekib_psi, dict):
+        ekib_text = json.dumps(ekib_psi, ensure_ascii=False)
+        advisors = extract_userid_links_from_text(ekib_text, origin)
+        (out_dir / "ekibimiz_psi.json").write_text(ekib_text, encoding="utf-8")
+        print(f"  -> PageSpeed JSON'dan {len(advisors)} danışman userId linki bulundu.")
+
+    # Selenium PageSpeed fallback (PSI API kota/boş dönerse)
+    if not advisors and selenium_store_fn is not None:
+        print("  [FALLBACK] /ekibimiz için Selenium PageSpeed deneniyor...")
+        ekib_html = out_dir / "ekibimiz_pagespeed.html"
+        try:
+            selenium_store_fn(
+                target_url=ekibimiz_url,
+                out_html=str(ekib_html),
+                wait_sec=wait_sec,
+                headless=headless,
+                stop_event=stop_event,
+            )
+            if ekib_html.exists():
+                advisors = extract_userid_links_from_text(
+                    ekib_html.read_text(encoding="utf-8", errors="ignore"),
+                    origin,
+                )
+                print(f"  -> Selenium PageSpeed HTML'den {len(advisors)} danışman userId linki bulundu.")
+        except BaseException as e:
+            print(f"  [WARN] /ekibimiz Selenium fallback hatası: {e}")
+
+    if max_advisors and max_advisors > 0:
+        advisors = advisors[:max_advisors]
+        print(f"  ℹ Danışman limiti uygulandı: ilk {len(advisors)} danışman taranacak.")
+
+    print(f"\n[FAZ 1 TAMAM] Toplam taranacak danışman (x): {len(advisors)}")
+
+    # ── FAZ 2: Her userId -> Sayfa 1, 2, 3... -> İlan Linklerini Topla ────────
+    global_items: Dict[str, Any] = {}
+    advisors_report: List[Dict[str, Any]] = []
+    page_limit = max_pages_per_advisor if max_pages_per_advisor > 0 else 50
+
+    for adv_idx, adv in enumerate(advisors, 1):
+        if stop_event and stop_event.is_set():
+            print("  [DURDURULDU] Kullanıcı işlemi durdurdu.")
+            break
+
+        uid = adv["user_id"]
+        adv_url = adv["url"]
+        print(f"\n[DANIŞMAN {adv_idx}/{len(advisors)}] userId={uid}")
+        print(f"  URL: {adv_url}")
+
+        adv_items: Dict[str, Any] = {}
+        adv_listings_meta: List[Dict[str, Any]] = []
+        crawled_offsets = set()
+        # Dinamik offset kuyruğu: 0 (1. sayfa) ile başlar; keşfedilen 2., 3... sayfalar otomatik eklenir
+        pending_offsets: List[int] = [0]
+        pages_crawled = 0
+
+        while pending_offsets and pages_crawled < page_limit:
+            if stop_event and stop_event.is_set():
+                break
+
+            offset = pending_offsets.pop(0)
+            if offset in crawled_offsets:
+                continue
+            crawled_offsets.add(offset)
+            page_no = (offset // 20) + 1
+            page_url = build_advisor_paged_url(adv_url, offset)
+            print(f"    [Sayfa {page_no} | offset={offset}] {page_url}")
+
+            psi_data = psi_fetch_fn(page_url, max(wait_sec, 60))
+            page_items: Dict[str, Any] = {}
+            raw_text_for_paging = ""
+
+            if psi_data and isinstance(psi_data, dict) and "lighthouseResult" in psi_data:
+                page_items = extract_psi_summaries_fn(psi_data) or {}
+                raw_text_for_paging = json.dumps(psi_data, ensure_ascii=False)
+            elif offset == 0 and selenium_store_fn is not None and extract_html_summaries_fn is not None:
+                print(f"    [FALLBACK] Danışman {uid[:10]} sayfa 1 için Selenium PageSpeed...")
+                adv_html = out_dir / f"advisor_{adv_idx}_p1.html"
+                try:
+                    selenium_store_fn(
+                        target_url=page_url,
+                        out_html=str(adv_html),
+                        wait_sec=wait_sec,
+                        headless=headless,
+                        stop_event=stop_event,
+                    )
+                    if adv_html.exists():
+                        raw_text_for_paging = adv_html.read_text(encoding="utf-8", errors="ignore")
+                        for s in extract_html_summaries_fn(adv_html):
+                            page_items[s.listing_id] = s
+                except BaseException as e:
+                    print(f"    [WARN] Danışman fallback hatası: {e}")
+
+            pages_crawled += 1
+
+            # Sayfa 2, 3, 4... linklerini JSON/HTML içinden keşfet!
+            discovered_offsets = extract_pagination_offsets_from_text(raw_text_for_paging, user_id=uid)
+            for d_off in discovered_offsets:
+                if d_off not in crawled_offsets and d_off not in pending_offsets and (d_off // 20) < page_limit:
+                    pending_offsets.append(d_off)
+
+            new_adv_items = {lid: s for lid, s in page_items.items() if lid not in adv_items}
+            print(
+                f"    -> Sayfa {page_no}: {len(page_items)} ilan, "
+                f"Yeni: {len(new_adv_items)} | Keşfedilen ek sayfalar: {discovered_offsets}"
+            )
+
+            for lid, s in new_adv_items.items():
+                adv_items[lid] = s
+                if lid not in global_items:
+                    global_items[lid] = s
+                adv_listings_meta.append({
+                    "id": getattr(s, "listing_id", lid),
+                    "title": getattr(s, "title", ""),
+                    "url": getattr(s, "detail_url", ""),
+                    "thumb": getattr(s, "thumb_url", ""),
+                    "page": page_no,
+                    "advisor_user_id": uid,
+                })
+
+            # Yeni ilan geldiyse ve sayfa doluysa (>= 15 ilan), bir sonraki offset'i (offset + 20) kuyruğa ekle
+            next_off = offset + 20
+            if len(new_adv_items) >= 15 and next_off not in crawled_offsets and next_off not in pending_offsets:
+                if (next_off // 20) < page_limit:
+                    pending_offsets.append(next_off)
+
+            pending_offsets.sort()
+            if pending_offsets and delay_between_requests > 0:
+                time.sleep(delay_between_requests)
+
+        advisors_report.append({
+            "user_id": uid,
+            "url": adv_url,
+            "expected_count": adv.get("expected_count", 0),
+            "pages_crawled": pages_crawled,
+            "listings_found": len(adv_items),
+            "listings": adv_listings_meta,
+        })
+        print(
+            f"  ✓ Danışman {adv_idx}/{len(advisors)} tamamlandı: "
+            f"{len(adv_items)} ilan ({pages_crawled} sayfa). Genel Toplam: {len(global_items)} ilan."
+        )
+
+    summary_list = list(global_items.values())
+    all_listing_urls = [getattr(s, "detail_url", "") for s in summary_list if getattr(s, "detail_url", "")]
+
+    report = {
+        "office_origin": origin,
+        "ekibimiz_url": ekibimiz_url,
+        "total_advisors": len(advisors),
+        "total_listings": len(summary_list),
+        "all_listing_urls": all_listing_urls,
+        "advisors": advisors_report,
+    }
+
+    json_path = out_dir / "office_team_listings.json"
+    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / "office_all_listing_links.txt").write_text("\n".join(all_listing_urls), encoding="utf-8")
+    _render_office_links_html(report, out_dir / "office_links_report.html")
+
+    print("\n" + "=" * 72)
+    print(f"  TAMAMLANDI: {len(advisors)} Danışman -> {len(summary_list)} Tekil İlan Linki")
+    print(f"  JSON : {json_path}")
+    print(f"  HTML : {out_dir / 'office_links_report.html'}")
+    print("=" * 72)
+
+    return json_path, summary_list, report
+
+
+if __name__ == "__main__":
+    import argparse
+    import app as nexa_app  # type: ignore
+
+    parser = argparse.ArgumentParser(description="NEXA.OS Ofis /ekibimiz -> userId -> x*y İlan Link Tarayıcı")
+    parser.add_argument("office_url", help="Örn: https://coldwellbankervip.sahibinden.com/ekibimiz")
+    parser.add_argument("--out", default="jobs/office_cli_run", help="Çıktı klasörü")
+    parser.add_argument("--max-pages", type=int, default=10, help="Danışman başına maks sayfa (0 = sınırsız)")
+    parser.add_argument("--max-advisors", type=int, default=0, help="Maks danışman sayısı (0 = tümü)")
+    parser.add_argument("--wait", type=int, default=50, help="PageSpeed timeout (sn)")
+    args = parser.parse_args()
+
+    crawl_office_ekibimiz(
+        office_url=args.office_url,
+        out_dir=Path(args.out),
+        psi_fetch_fn=nexa_app._psi_api_fetch,
+        extract_psi_summaries_fn=nexa_app._extract_psi_summaries,
+        selenium_store_fn=nexa_app.step1_pagespeed_store,
+        extract_html_summaries_fn=nexa_app.step2_extract_summaries,
+        wait_sec=args.wait,
+        max_pages_per_advisor=args.max_pages,
+        max_advisors=args.max_advisors,
+    )
