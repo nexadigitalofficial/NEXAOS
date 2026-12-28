@@ -76,38 +76,61 @@ def extract_userid_links_from_text(
     office_origin: str,
 ) -> List[Dict[str, Any]]:
     """
-    PageSpeed JSON veya HTML metninden tüm tekil `userId` danışman linklerini çıkarır.
-    HTML-escaped (&amp;userId=), JSON-escaped (\\u0026userId=) ve düz userId= kalıplarını yakalar.
+    PageSpeed JSON veya HTML metninden tüm tekil danışman `userId` linklerini çıkarır:
+      1) Doğrudan `userId=<şifreli_id>` linkleri (HTML/JSON kaçışlı dahil)
+      2) Profil fotoğrafı kuralı: `profile_<NUMARA>_` -> `https://<ofis>.sahibinden.com/?userId=<NUMARA>`
+         (Sayısal ID de doğrudan aynı danışman portföy sayfasını açar!)
     """
     if not text:
         return []
 
     origin = office_origin.rstrip("/")
-    # JSON unicode escape ve HTML entity temizliği
     cleaned = text.replace("\\u0026", "&").replace("\\u003d", "=").replace("\\/", "/")
-    cleaned = html_lib.unescape(cleaned)
+    for _ in range(3):
+        cleaned = html_lib.unescape(cleaned)
 
-    pattern = re.compile(r"(?:\?|&|&amp;)userId=([A-Za-z0-9_\-]{10,64})")
     advisors: List[Dict[str, Any]] = []
     seen = set()
 
+    # 1) Profil fotoğrafındaki sayısal danışman ID'leri: profile_(\d{6,})_
+    #    (PageSpeed JSON network-requests içinde tüm fotoğraflı danışmanlar buradan çıkar!)
+    for m in re.finditer(r"profile_(\d{6,})_", cleaned):
+        num_id = m.group(1).strip()
+        if not num_id or num_id in seen:
+            continue
+        seen.add(num_id)
+
+        w = cleaned[max(0, m.start() - 400): min(len(cleaned), m.end() + 200)]
+        names = [
+            a.strip()
+            for a in re.findall(r'(?:alt|title)="([^"/]{4,40})"', w)
+            if "bayt" not in a.lower() and "sahibinden" not in a.lower()
+        ]
+        m_cnt = re.search(r"(\d+)\s*[İiIı]lan[ıiIı]?\s*G[öo]ster", w)
+        advisors.append({
+            "user_id": num_id,
+            "id_type": "numeric_profile",
+            "name": names[0] if names else "",
+            "url": f"{origin}/?userId={num_id}",
+            "expected_count": int(m_cnt.group(1)) if m_cnt else 0,
+        })
+
+    # 2) Doğrudan href / JSON içindeki şifreli userId= linkleri
+    pattern = re.compile(r"(?:\?|&|&amp;)userId=([A-Za-z0-9_\-]{10,64})")
     for m in pattern.finditer(cleaned):
         uid = m.group(1).strip()
         if not uid or uid in seen:
             continue
         seen.add(uid)
 
-        # Yakın çevreden ilan sayısı tahmini (opsiyonel bilgilendirme)
-        ctx_start = max(0, m.start() - 220)
-        ctx_end = min(len(cleaned), m.end() + 220)
-        ctx = cleaned[ctx_start:ctx_end]
+        ctx = cleaned[max(0, m.start() - 220): min(len(cleaned), m.end() + 220)]
         m_cnt = re.search(r"(\d+)\s*[İiIı]lan[ıiIı]?\s*G[öo]ster", ctx)
-        expected_count = int(m_cnt.group(1)) if m_cnt else 0
-
         advisors.append({
             "user_id": uid,
+            "id_type": "encoded_href",
+            "name": "",
             "url": f"{origin}/?userId={uid}",
-            "expected_count": expected_count,
+            "expected_count": int(m_cnt.group(1)) if m_cnt else 0,
         })
 
     return advisors
@@ -264,6 +287,7 @@ def crawl_office_ekibimiz(
     headless: bool = True,
     max_pages_per_advisor: int = 10,
     max_advisors: int = 0,
+    include_unmatched_store_pass: bool = True,
     delay_between_requests: float = 1.0,
     stop_event=None,
 ) -> Tuple[Path, List[Any], Dict[str, Any]]:
@@ -427,8 +451,21 @@ def crawl_office_ekibimiz(
             if pending_offsets and delay_between_requests > 0:
                 time.sleep(delay_between_requests)
 
+        # Aynı danışman hem sayısal (profile_NUMARA_) hem şifreli userId ile geldiyse tekilleştir
+        adv_id_set = set(adv_items.keys())
+        is_alias_duplicate = (
+            bool(adv_id_set)
+            and adv.get("id_type") == "encoded_href"
+            and any(adv_id_set.issubset({it["id"] for it in prev["listings"]}) for prev in advisors_report if prev["listings"])
+        )
+        if is_alias_duplicate:
+            print(f"  ℹ Danışman {adv_idx}/{len(advisors)} ({uid}) önceki sayısal ID ile aynı portföy — mükerrer elendi.")
+            continue
+
         advisors_report.append({
             "user_id": uid,
+            "id_type": adv.get("id_type", "encoded_href"),
+            "name": adv.get("name", ""),
             "url": adv_url,
             "expected_count": adv.get("expected_count", 0),
             "pages_crawled": pages_crawled,
@@ -439,6 +476,54 @@ def crawl_office_ekibimiz(
             f"  ✓ Danışman {adv_idx}/{len(advisors)} tamamlandı: "
             f"{len(adv_items)} ilan ({pages_crawled} sayfa). Genel Toplam: {len(global_items)} ilan."
         )
+
+    # ── FAZ 2.5: Fotoğrafsız / Eşleşmeyen Danışmanlar İçin Mağaza Kökü Fark Taraması ──
+    if include_unmatched_store_pass and not (stop_event and stop_event.is_set()):
+        print("\n[FAZ 2.5] Fotoğrafsız danışman ilanları için ofis mağaza kökü fark taraması...")
+        unmatched_meta: List[Dict[str, Any]] = []
+        store_pages_crawled = 0
+        for p_idx in range(page_limit):
+            if stop_event and stop_event.is_set():
+                break
+            off = p_idx * 20
+            s_url = build_advisor_paged_url(f"{origin}/", off)
+            s_psi = _call_psi(s_url)
+            if not s_psi or not isinstance(s_psi, dict) or "lighthouseResult" not in s_psi:
+                break
+            store_pages_crawled += 1
+            s_items = extract_psi_summaries_fn(s_psi) or {}
+            if not s_items:
+                break
+            new_unmatched = 0
+            for lid, s in s_items.items():
+                if lid not in global_items:
+                    global_items[lid] = s
+                    new_unmatched += 1
+                    unmatched_meta.append({
+                        "id": getattr(s, "listing_id", lid),
+                        "title": getattr(s, "title", ""),
+                        "url": getattr(s, "detail_url", ""),
+                        "thumb": getattr(s, "thumb_url", ""),
+                        "page": p_idx + 1,
+                        "advisor_user_id": "unmatched_store_root",
+                    })
+            print(f"    [Mağaza Sayfa {p_idx + 1}] {len(s_items)} ilan görüldü, {new_unmatched} yeni (eşleşmeyen) eklendi.")
+            if len(s_items) < 15:
+                break
+            if delay_between_requests > 0:
+                time.sleep(delay_between_requests)
+        if unmatched_meta:
+            advisors_report.append({
+                "user_id": "unmatched_store_root",
+                "id_type": "store_delta",
+                "name": "Fotoğrafsız / Diğer Danışmanlar (Mağaza Farkı)",
+                "url": f"{origin}/",
+                "expected_count": len(unmatched_meta),
+                "pages_crawled": store_pages_crawled,
+                "listings_found": len(unmatched_meta),
+                "listings": unmatched_meta,
+            })
+            print(f"  ✓ Mağaza fark taraması tamamlandı: +{len(unmatched_meta)} ek ilan yakalandı!")
 
     summary_list = list(global_items.values())
     all_listing_urls = [getattr(s, "detail_url", "") for s in summary_list if getattr(s, "detail_url", "")]
