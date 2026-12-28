@@ -140,6 +140,186 @@ def extract_listings_from_html_text(html_text: str) -> Dict[str, OfficeListingIt
     return items
 
 
+BASE_DIR = Path(__file__).resolve().parent
+OFFICE_CACHE_DIR = BASE_DIR / "data" / "office_caches"
+
+
+def _office_cache_file(office_origin: str) -> Path:
+    host = urllib.parse.urlsplit(office_origin).netloc.lower()
+    safe = re.sub(r"[^a-z0-9._-]+", "_", host) or "office"
+    return OFFICE_CACHE_DIR / f"{safe}.json"
+
+
+def load_office_advisor_cache(office_origin: str) -> List[Dict[str, Any]]:
+    """Ofis için daha önce otomatik keşfedilmiş tüm danışman userId'lerini yükler."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+
+    candidate_files = [_office_cache_file(office_origin)]
+    # coldwellbankervip için mevcut doğrulanmış önbelleği de otomatik dahil et
+    if "coldwellbankervip.sahibinden.com" in office_origin.lower():
+        candidate_files.append(BASE_DIR / "data" / "cb_vip_ekip_linkleri.json")
+
+    for fp in candidate_files:
+        if not fp.exists():
+            continue
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            for a in data.get("advisors", []):
+                uid = str(a.get("user_id") or "").strip()
+                if not uid or uid in seen or uid == "unmatched_store_root":
+                    continue
+                seen.add(uid)
+                out.append({
+                    "user_id": uid,
+                    "id_type": a.get("id_type") or ("numeric_profile" if uid.isdigit() else "cached_verified"),
+                    "name": a.get("name", ""),
+                    "url": a.get("url") or f"{office_origin.rstrip('/')}/?userId={uid}",
+                    "expected_count": int(a.get("expected_count") or a.get("listing_count") or 0),
+                })
+        except Exception:
+            continue
+    return out
+
+
+def save_office_advisor_cache(office_origin: str, advisors: List[Dict[str, Any]]) -> Path:
+    """Keşfedilen tüm tekil danışman userId'lerini kalıcı ofis önbelleğine kaydeder."""
+    fp = _office_cache_file(office_origin)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    clean_list = []
+    seen = set()
+    for a in advisors:
+        uid = str(a.get("user_id") or "").strip()
+        if not uid or uid in seen or uid == "unmatched_store_root":
+            continue
+        seen.add(uid)
+        clean_list.append({
+            "user_id": uid,
+            "id_type": a.get("id_type", "discovered"),
+            "name": a.get("name", ""),
+            "url": a.get("url") or f"{office_origin.rstrip('/')}/?userId={uid}",
+            "expected_count": int(a.get("expected_count") or a.get("listings_found") or 0),
+        })
+    payload = {
+        "office_origin": office_origin,
+        "total_advisors": len(clean_list),
+        "advisors": clean_list,
+    }
+    fp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return fp
+
+
+def _crawl_single_advisor_pages(
+    adv: Dict[str, Any],
+    adv_idx_label: str,
+    out_dir: Path,
+    page_limit: int,
+    wait_sec: int,
+    headless: bool,
+    chromium_healthy: bool,
+    fetch_chromium: Callable[..., Tuple[Optional[str], str]],
+    call_psi: Callable[[str], Optional[dict]],
+    extract_psi_summaries_fn: Callable[[dict], Dict[str, Any]],
+    selenium_store_fn: Optional[Callable[..., Path]],
+    extract_html_summaries_fn: Optional[Callable[[Path], List[Any]]],
+    global_items: Dict[str, Any],
+    delay_between_requests: float,
+    stop_event=None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], int, bool]:
+    """Tek bir danışmanın 1, 2, 3... tüm sayfalarını tarar ve ilanlarını döner."""
+    uid = adv["user_id"]
+    adv_url = adv["url"]
+    adv_items: Dict[str, Any] = {}
+    adv_listings_meta: List[Dict[str, Any]] = []
+    crawled_offsets = set()
+    pending_offsets: List[int] = [0]
+    pages_crawled = 0
+
+    while pending_offsets and pages_crawled < page_limit:
+        if stop_event and stop_event.is_set():
+            break
+
+        offset = pending_offsets.pop(0)
+        if offset in crawled_offsets:
+            continue
+        crawled_offsets.add(offset)
+        page_no = (offset // 20) + 1
+        page_url = build_advisor_paged_url(adv_url, offset)
+        print(f"    [Sayfa {page_no} | offset={offset}] {page_url}")
+
+        page_items: Dict[str, Any] = {}
+        raw_text_for_paging = ""
+
+        if chromium_healthy:
+            ch_page_html, ch_page_reason = fetch_chromium(
+                page_url, timeout_ms=max(wait_sec, 25) * 1000, headless=headless
+            )
+            if ch_page_html:
+                page_items = extract_listings_from_html_text(ch_page_html)
+                raw_text_for_paging = ch_page_html
+            else:
+                print(f"    [FALLBACK] Sayfa {page_no} Chromium başarısız ({ch_page_reason}) -> PageSpeed JSON...")
+                chromium_healthy = False
+
+        if not page_items:
+            psi_data = call_psi(page_url)
+            if psi_data and isinstance(psi_data, dict) and "lighthouseResult" in psi_data:
+                page_items = extract_psi_summaries_fn(psi_data) or {}
+                raw_text_for_paging = json.dumps(psi_data, ensure_ascii=False)
+            elif offset == 0 and selenium_store_fn is not None and extract_html_summaries_fn is not None:
+                adv_html = out_dir / f"advisor_{adv_idx_label}_p1.html"
+                try:
+                    selenium_store_fn(
+                        target_url=page_url,
+                        out_html=str(adv_html),
+                        wait_sec=wait_sec,
+                        headless=headless,
+                        stop_event=stop_event,
+                    )
+                    if adv_html.exists():
+                        raw_text_for_paging = adv_html.read_text(encoding="utf-8", errors="ignore")
+                        for s in extract_html_summaries_fn(adv_html):
+                            page_items[s.listing_id] = s
+                except BaseException as e:
+                    print(f"    [WARN] Danışman fallback hatası: {e}")
+
+        pages_crawled += 1
+        discovered_offsets = extract_pagination_offsets_from_text(raw_text_for_paging, user_id=uid)
+        for d_off in discovered_offsets:
+            if d_off not in crawled_offsets and d_off not in pending_offsets and (d_off // 20) < page_limit:
+                pending_offsets.append(d_off)
+
+        new_adv_items = {lid: s for lid, s in page_items.items() if lid not in adv_items}
+        print(
+            f"    -> Sayfa {page_no}: {len(page_items)} ilan, "
+            f"Yeni: {len(new_adv_items)} | Keşfedilen ek sayfalar: {discovered_offsets}"
+        )
+
+        for lid, s in new_adv_items.items():
+            adv_items[lid] = s
+            if lid not in global_items:
+                global_items[lid] = s
+            adv_listings_meta.append({
+                "id": getattr(s, "listing_id", lid),
+                "title": getattr(s, "title", ""),
+                "url": getattr(s, "detail_url", ""),
+                "thumb": getattr(s, "thumb_url", ""),
+                "page": page_no,
+                "advisor_user_id": uid,
+            })
+
+        next_off = offset + 20
+        if len(new_adv_items) >= 15 and next_off not in crawled_offsets and next_off not in pending_offsets:
+            if (next_off // 20) < page_limit:
+                pending_offsets.append(next_off)
+
+        pending_offsets.sort()
+        if pending_offsets and delay_between_requests > 0:
+            time.sleep(delay_between_requests)
+
+    return adv_items, adv_listings_meta, pages_crawled, chromium_healthy
+
+
 def normalize_office_ekibimiz_url(office_url: str) -> Tuple[str, str]:
     """
     Herhangi bir Sahibinden ofis/mağaza URL'sinden ofis kökünü ve `/ekibimiz` URL'sini üretir.
@@ -396,6 +576,9 @@ def crawl_office_ekibimiz(
     max_pages_per_advisor: int = 10,
     max_advisors: int = 0,
     include_unmatched_store_pass: bool = True,
+    auto_recover_photoless_advisors: bool = True,
+    max_photoless_probes: int = 12,
+    use_office_cache: bool = True,
     prefer_chromium: bool = True,
     chromium_fetch_fn: Optional[Callable[..., Tuple[Optional[str], str]]] = None,
     delay_between_requests: float = 1.0,
@@ -482,6 +665,20 @@ def crawl_office_ekibimiz(
         except BaseException as e:
             print(f"  [WARN] /ekibimiz Selenium fallback hatası: {e}")
 
+    # Ofis kalıcı önbelleğindeki bilinen danışmanları (fotoğrafsızlar dahil) otomatik birleştir
+    if use_office_cache:
+        cached_advs = load_office_advisor_cache(origin)
+        if cached_advs:
+            existing_uids = {a["user_id"] for a in advisors}
+            merged_added = 0
+            for ca in cached_advs:
+                if ca["user_id"] not in existing_uids:
+                    advisors.append(ca)
+                    existing_uids.add(ca["user_id"])
+                    merged_added += 1
+            if merged_added:
+                print(f"  ✓ Ofis önbelleğinden +{merged_added} bilinen danışman otomatik birleştirildi.")
+
     if max_advisors and max_advisors > 0:
         advisors = advisors[:max_advisors]
         print(f"  ℹ Danışman limiti uygulandı: ilk {len(advisors)} danışman taranacak.")
@@ -491,6 +688,7 @@ def crawl_office_ekibimiz(
     # ── FAZ 2: Her userId -> Sayfa 1, 2, 3... -> İlan Linklerini Topla ────────
     global_items: Dict[str, Any] = {}
     advisors_report: List[Dict[str, Any]] = []
+    known_uids = {a["user_id"] for a in advisors}
     page_limit = max_pages_per_advisor if max_pages_per_advisor > 0 else 50
 
     for adv_idx, adv in enumerate(advisors, 1):
@@ -503,110 +701,33 @@ def crawl_office_ekibimiz(
         print(f"\n[DANIŞMAN {adv_idx}/{len(advisors)}] userId={uid}")
         print(f"  URL: {adv_url}")
 
-        adv_items: Dict[str, Any] = {}
-        adv_listings_meta: List[Dict[str, Any]] = []
-        crawled_offsets = set()
-        # Dinamik offset kuyruğu: 0 (1. sayfa) ile başlar; keşfedilen 2., 3... sayfalar otomatik eklenir
-        pending_offsets: List[int] = [0]
-        pages_crawled = 0
-
-        while pending_offsets and pages_crawled < page_limit:
-            if stop_event and stop_event.is_set():
-                break
-
-            offset = pending_offsets.pop(0)
-            if offset in crawled_offsets:
-                continue
-            crawled_offsets.add(offset)
-            page_no = (offset // 20) + 1
-            page_url = build_advisor_paged_url(adv_url, offset)
-            print(f"    [Sayfa {page_no} | offset={offset}] {page_url}")
-
-            page_items: Dict[str, Any] = {}
-            raw_text_for_paging = ""
-
-            # 1. Önce Chromium dene (sağlıklıysa)
-            if chromium_healthy:
-                ch_page_html, ch_page_reason = fetch_chromium(
-                    page_url, timeout_ms=max(wait_sec, 25) * 1000, headless=headless
-                )
-                if ch_page_html:
-                    page_items = extract_listings_from_html_text(ch_page_html)
-                    raw_text_for_paging = ch_page_html
-                else:
-                    print(f"    [FALLBACK] Sayfa {page_no} Chromium başarısız ({ch_page_reason}) -> PageSpeed JSON...")
-                    chromium_healthy = False
-
-            # 2. Chromium sonuç vermediyse PageSpeed JSON fallback
-            if not page_items:
-                psi_data = _call_psi(page_url)
-                if psi_data and isinstance(psi_data, dict) and "lighthouseResult" in psi_data:
-                    page_items = extract_psi_summaries_fn(psi_data) or {}
-                    raw_text_for_paging = json.dumps(psi_data, ensure_ascii=False)
-                elif offset == 0 and selenium_store_fn is not None and extract_html_summaries_fn is not None:
-                    print(f"    [FALLBACK] Danışman {uid[:10]} sayfa 1 için Selenium PageSpeed...")
-                    adv_html = out_dir / f"advisor_{adv_idx}_p1.html"
-                    try:
-                        selenium_store_fn(
-                            target_url=page_url,
-                            out_html=str(adv_html),
-                            wait_sec=wait_sec,
-                            headless=headless,
-                            stop_event=stop_event,
-                        )
-                        if adv_html.exists():
-                            raw_text_for_paging = adv_html.read_text(encoding="utf-8", errors="ignore")
-                            for s in extract_html_summaries_fn(adv_html):
-                                page_items[s.listing_id] = s
-                    except BaseException as e:
-                        print(f"    [WARN] Danışman fallback hatası: {e}")
-
-            pages_crawled += 1
-
-            # Sayfa 2, 3, 4... linklerini JSON/HTML içinden keşfet!
-            discovered_offsets = extract_pagination_offsets_from_text(raw_text_for_paging, user_id=uid)
-            for d_off in discovered_offsets:
-                if d_off not in crawled_offsets and d_off not in pending_offsets and (d_off // 20) < page_limit:
-                    pending_offsets.append(d_off)
-
-            new_adv_items = {lid: s for lid, s in page_items.items() if lid not in adv_items}
-            print(
-                f"    -> Sayfa {page_no}: {len(page_items)} ilan, "
-                f"Yeni: {len(new_adv_items)} | Keşfedilen ek sayfalar: {discovered_offsets}"
-            )
-
-            for lid, s in new_adv_items.items():
-                adv_items[lid] = s
-                if lid not in global_items:
-                    global_items[lid] = s
-                adv_listings_meta.append({
-                    "id": getattr(s, "listing_id", lid),
-                    "title": getattr(s, "title", ""),
-                    "url": getattr(s, "detail_url", ""),
-                    "thumb": getattr(s, "thumb_url", ""),
-                    "page": page_no,
-                    "advisor_user_id": uid,
-                })
-
-            # Yeni ilan geldiyse ve sayfa doluysa (>= 15 ilan), bir sonraki offset'i (offset + 20) kuyruğa ekle
-            next_off = offset + 20
-            if len(new_adv_items) >= 15 and next_off not in crawled_offsets and next_off not in pending_offsets:
-                if (next_off // 20) < page_limit:
-                    pending_offsets.append(next_off)
-
-            pending_offsets.sort()
-            if pending_offsets and delay_between_requests > 0:
-                time.sleep(delay_between_requests)
+        adv_items, adv_listings_meta, pages_crawled, chromium_healthy = _crawl_single_advisor_pages(
+            adv=adv,
+            adv_idx_label=str(adv_idx),
+            out_dir=out_dir,
+            page_limit=page_limit,
+            wait_sec=wait_sec,
+            headless=headless,
+            chromium_healthy=chromium_healthy,
+            fetch_chromium=fetch_chromium,
+            call_psi=_call_psi,
+            extract_psi_summaries_fn=extract_psi_summaries_fn,
+            selenium_store_fn=selenium_store_fn,
+            extract_html_summaries_fn=extract_html_summaries_fn,
+            global_items=global_items,
+            delay_between_requests=delay_between_requests,
+            stop_event=stop_event,
+        )
 
         # Aynı danışman hem sayısal (profile_NUMARA_) hem şifreli userId ile geldiyse tekilleştir
         adv_id_set = set(adv_items.keys())
         is_alias_duplicate = (
             bool(adv_id_set)
-            and adv.get("id_type") == "encoded_href"
+            and adv.get("id_type") in ("encoded_href", "cached_verified")
             and any(adv_id_set.issubset({it["id"] for it in prev["listings"]}) for prev in advisors_report if prev["listings"])
         )
         if is_alias_duplicate:
-            print(f"  ℹ Danışman {adv_idx}/{len(advisors)} ({uid}) önceki sayısal ID ile aynı portföy — mükerrer elendi.")
+            print(f"  ℹ Danışman {adv_idx}/{len(advisors)} ({uid}) önceki ID ile aynı portföy — mükerrer elendi.")
             continue
 
         advisors_report.append({
@@ -625,10 +746,10 @@ def crawl_office_ekibimiz(
         )
 
     # ── FAZ 2.5: Fotoğrafsız / Eşleşmeyen Danışmanlar İçin Mağaza Kökü Fark Taraması ──
+    unmatched_meta: List[Dict[str, Any]] = []
+    store_pages_crawled = 0
     if include_unmatched_store_pass and not (stop_event and stop_event.is_set()):
         print("\n[FAZ 2.5] Fotoğrafsız danışman ilanları için ofis mağaza kökü fark taraması...")
-        unmatched_meta: List[Dict[str, Any]] = []
-        store_pages_crawled = 0
         for p_idx in range(page_limit):
             if stop_event and stop_event.is_set():
                 break
@@ -659,27 +780,110 @@ def crawl_office_ekibimiz(
                 break
             if delay_between_requests > 0:
                 time.sleep(delay_between_requests)
-        if unmatched_meta:
-            advisors_report.append({
-                "user_id": "unmatched_store_root",
-                "id_type": "store_delta",
-                "name": "Fotoğrafsız / Diğer Danışmanlar (Mağaza Farkı)",
-                "url": f"{origin}/",
-                "expected_count": len(unmatched_meta),
-                "pages_crawled": store_pages_crawled,
-                "listings_found": len(unmatched_meta),
-                "listings": unmatched_meta,
-            })
-            print(f"  ✓ Mağaza fark taraması tamamlandı: +{len(unmatched_meta)} ek ilan yakalandı!")
+
+    # ── FAZ 2.6: Otonom Fotoğrafsız Danışman Kurtarma (Detay PageSpeed -> Yeni userId -> Tam Tarama) ──
+    if auto_recover_photoless_advisors and unmatched_meta and not (stop_event and stop_event.is_set()):
+        print(f"\n[FAZ 2.6] Otonom fotoğrafsız danışman kurtarma başlıyor ({len(unmatched_meta)} eşleşmeyen ilan)...")
+        remaining_unmatched = {it["id"]: it for it in unmatched_meta}
+        probes_done = 0
+        recovered_count = 0
+
+        while remaining_unmatched and probes_done < max_photoless_probes:
+            if stop_event and stop_event.is_set():
+                break
+            sample_lid, sample_item = next(iter(remaining_unmatched.items()))
+            sample_url = sample_item.get("url", "")
+            probes_done += 1
+            if not sample_url:
+                remaining_unmatched.pop(sample_lid, None)
+                continue
+
+            print(f"    [Probe {probes_done}/{max_photoless_probes}] İlan #{sample_lid} detayından danışman userId aranıyor...")
+            det_psi = _call_psi(sample_url)
+            found_new_adv = None
+            if det_psi and isinstance(det_psi, dict):
+                det_text = json.dumps(det_psi, ensure_ascii=False)
+                cands = extract_userid_links_from_text(det_text, origin)
+                for c in cands:
+                    if c["user_id"] not in known_uids:
+                        found_new_adv = c
+                        found_new_adv["id_type"] = "auto_recovered_from_detail"
+                        break
+
+            if found_new_adv:
+                new_uid = found_new_adv["user_id"]
+                known_uids.add(new_uid)
+                recovered_count += 1
+                print(f"    ✓ YENİ FOTOĞRAFSIZ DANIŞMAN KEŞFEDİLDİ: userId={new_uid} -> tüm sayfaları taranıyor!")
+                rec_items, rec_meta, rec_pages, chromium_healthy = _crawl_single_advisor_pages(
+                    adv=found_new_adv,
+                    adv_idx_label=f"rec_{recovered_count}",
+                    out_dir=out_dir,
+                    page_limit=page_limit,
+                    wait_sec=wait_sec,
+                    headless=headless,
+                    chromium_healthy=chromium_healthy,
+                    fetch_chromium=fetch_chromium,
+                    call_psi=_call_psi,
+                    extract_psi_summaries_fn=extract_psi_summaries_fn,
+                    selenium_store_fn=selenium_store_fn,
+                    extract_html_summaries_fn=extract_html_summaries_fn,
+                    global_items=global_items,
+                    delay_between_requests=delay_between_requests,
+                    stop_event=stop_event,
+                )
+                advisors_report.append({
+                    "user_id": new_uid,
+                    "id_type": "auto_recovered_from_detail",
+                    "name": found_new_adv.get("name", ""),
+                    "url": found_new_adv["url"],
+                    "expected_count": len(rec_items),
+                    "pages_crawled": rec_pages,
+                    "listings_found": len(rec_items),
+                    "listings": rec_meta,
+                })
+                # Bu danışmanın tüm ilanlarını unmatched havuzundan anında düş!
+                for rlid in list(rec_items.keys()) + [sample_lid]:
+                    remaining_unmatched.pop(rlid, None)
+                print(f"    ✓ Danışman {new_uid} eklendi ({len(rec_items)} ilan). Kalan eşleşmeyen: {len(remaining_unmatched)}")
+            else:
+                # Bu ilandan userId çıkmadıysa bir sonrakine geç (ilan yine de unmatched'da korunur)
+                remaining_unmatched.pop(sample_lid, None)
+
+        # Hâlâ hiçbir danışmana bağlanamayan ilanlar varsa unmatched grubu olarak sakla
+        attributed_ids = {it["id"] for a in advisors_report for it in a.get("listings", [])}
+        still_unmatched = [it for it in unmatched_meta if it["id"] not in attributed_ids]
+        unmatched_meta = still_unmatched
+
+    if unmatched_meta:
+        advisors_report.append({
+            "user_id": "unmatched_store_root",
+            "id_type": "store_delta",
+            "name": "Fotoğrafsız / Diğer Danışmanlar (Mağaza Farkı)",
+            "url": f"{origin}/",
+            "expected_count": len(unmatched_meta),
+            "pages_crawled": store_pages_crawled,
+            "listings_found": len(unmatched_meta),
+            "listings": unmatched_meta,
+        })
+        print(f"  ✓ Mağaza fark grubu kaydedildi: {len(unmatched_meta)} ek ilan.")
+
+    # Keşfedilen tüm gerçek danışmanları bir sonraki tarama için kalıcı önbelleğe kaydet
+    if use_office_cache and advisors_report:
+        real_advs = [a for a in advisors_report if a.get("user_id") != "unmatched_store_root"]
+        if real_advs:
+            cache_fp = save_office_advisor_cache(origin, real_advs)
+            print(f"  ✓ Ofis danışman önbelleği güncellendi ({len(real_advs)} danışman): {cache_fp}")
 
     summary_list = list(global_items.values())
     all_listing_urls = [getattr(s, "detail_url", "") for s in summary_list if getattr(s, "detail_url", "")]
 
+    real_advisor_count = len([a for a in advisors_report if a.get("user_id") != "unmatched_store_root"])
     report = {
         "office_origin": origin,
         "ekibimiz_url": ekibimiz_url,
         "phase1_method": phase1_method,
-        "total_advisors": len(advisors),
+        "total_advisors": real_advisor_count or len(advisors),
         "total_listings": len(summary_list),
         "all_listing_urls": all_listing_urls,
         "advisors": advisors_report,
