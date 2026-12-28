@@ -28,8 +28,116 @@ import json
 import re
 import time
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+@dataclass
+class OfficeListingItem:
+    """Standart ListingSummary uyumlu ilan özeti (Chromium veya PageSpeed çıktısı)."""
+    listing_id: str
+    title: str
+    thumb_url: str
+    detail_url: str
+
+
+def _is_blocked_html(html_text: str) -> Optional[str]:
+    """CAPTCHA / Cloudflare / 403 doğrulama ekranı varsa dürüstçe sebep döner (bypass denemez)."""
+    if not html_text or len(html_text) < 400:
+        return "empty_or_short_html"
+    low = html_text.lower()
+    for marker, reason in (
+        ("just a moment", "cloudflare_challenge"),
+        ("cf-mitigated", "cloudflare_challenge"),
+        ("checking your browser", "cloudflare_challenge"),
+        ("turnstile", "captcha_gate"),
+        ("g-recaptcha", "captcha_gate"),
+        ("olağandışı erişim", "rate_limit_gate"),
+    ):
+        if marker in low:
+            return reason
+    return None
+
+
+def _try_chromium_fetch_html(
+    url: str,
+    timeout_ms: int = 25000,
+    headless: bool = True,
+) -> Tuple[Optional[str], str]:
+    """
+    Standart Playwright Chromium ile sayfayı normal şekilde açıp HTML döner.
+    CAPTCHA/Cloudflare/hata durumunda bypass DENEMEZ; (None, reason) döner ve
+    çağıran fonksiyon otomatik olarak PageSpeed JSON fallback metoduna geçer.
+    """
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+    except Exception:
+        return None, "playwright_not_installed"
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=headless)
+            try:
+                context = browser.new_context(
+                    locale="tr-TR",
+                    viewport={"width": 1366, "height": 900},
+                )
+                page = context.new_page()
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                status = resp.status if resp else 0
+                if status >= 400:
+                    return None, f"chromium_http_{status}"
+                page.wait_for_timeout(1200)
+                content = page.content()
+                blocked = _is_blocked_html(content)
+                if blocked:
+                    return None, f"chromium_{blocked}"
+                return content, "chromium"
+            finally:
+                browser.close()
+    except Exception as exc:
+        return None, f"chromium_error:{str(exc)[:120]}"
+
+
+def extract_listings_from_html_text(html_text: str) -> Dict[str, OfficeListingItem]:
+    """Standart Sahibinden HTML çıktısından ilan linklerini ve başlıklarını çıkarır."""
+    items: Dict[str, OfficeListingItem] = {}
+    if not html_text:
+        return items
+
+    cleaned = html_lib.unescape(html_text)
+    # 1) Doğrudan /ilan/<slug>-<ID>/detay linkleri
+    for m in re.finditer(
+        r'href=["\']?(https?://(?:www\.)?sahibinden\.com)?(/ilan/([a-zA-Z0-9_\-]+?)-(\d{6,})/detay)["\']?',
+        cleaned,
+        re.IGNORECASE,
+    ):
+        path = m.group(2)
+        slug = m.group(3)
+        lid = m.group(4)
+        if lid not in items:
+            items[lid] = OfficeListingItem(
+                listing_id=lid,
+                title=slug.replace("-", " ").title(),
+                thumb_url="",
+                detail_url=f"https://www.sahibinden.com{path}",
+            )
+
+    # 2) Küçük görsel (lthmb_<ID>) fallback
+    for m in re.finditer(r'(https?://[^"\'\s<>]*photos/\d+/\d+/\d+/lthmb_(\d{6,})[^"\'\s<>]*)', cleaned):
+        thumb, lid = m.group(1), m.group(2)[:10]
+        if lid in items:
+            if not items[lid].thumb_url:
+                items[lid].thumb_url = thumb
+        else:
+            items[lid] = OfficeListingItem(
+                listing_id=lid,
+                title=f"İlan #{lid}",
+                thumb_url=thumb,
+                detail_url=f"https://www.sahibinden.com/ilan/{lid}/detay",
+            )
+    return items
 
 
 def normalize_office_ekibimiz_url(office_url: str) -> Tuple[str, str]:
@@ -288,27 +396,32 @@ def crawl_office_ekibimiz(
     max_pages_per_advisor: int = 10,
     max_advisors: int = 0,
     include_unmatched_store_pass: bool = True,
+    prefer_chromium: bool = True,
+    chromium_fetch_fn: Optional[Callable[..., Tuple[Optional[str], str]]] = None,
     delay_between_requests: float = 1.0,
     stop_event=None,
 ) -> Tuple[Path, List[Any], Dict[str, Any]]:
     """
-    Ofis linki -> /ekibimiz (PageSpeed JSON) -> x adet userId -> her userId için
-    Sayfa 1, 2, 3... (PageSpeed JSON + sayfa link keşfi + pagingOffset) -> tüm x*y ilan linkleri.
+    Ofis linki -> /ekibimiz (1. Chromium, olmazsa PageSpeed JSON fallback) -> x adet userId
+    -> her userId için Sayfa 1, 2, 3... (1. Chromium, olmazsa PageSpeed JSON fallback)
+    -> tüm x*y ilan linkleri.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     origin, ekibimiz_url = normalize_office_ekibimiz_url(office_url)
+    fetch_chromium = chromium_fetch_fn or _try_chromium_fetch_html
 
     print("=" * 72)
-    print("  NEXA.OS OFİS / EKİBİMİZ TARAYICI (x Danışman × y İlan + Çoklu Sayfa)")
+    print("  NEXA.OS OFİS / EKİBİMİZ TARAYICI (Chromium -> PageSpeed Fallback)")
     print("=" * 72)
     print(f"  Ofis Kökü    : {origin}")
     print(f"  Ekibimiz URL : {ekibimiz_url}")
     print(f"  Maks Sayfa/D : {max_pages_per_advisor if max_pages_per_advisor > 0 else 'Sınırsız'}")
 
-    # ── FAZ 1: /ekibimiz -> PageSpeed JSON -> userId Linklerini Çıkar ─────────
-    print("\n[FAZ 1] /ekibimiz sayfası PageSpeed (4 kategori: performance+seo+accessibility+best-practices) ile taranıyor...")
+    # ── FAZ 1: /ekibimiz -> 1. Chromium, olmazsa PageSpeed JSON Fallback ─────
     advisors: List[Dict[str, Any]] = []
+    phase1_method = "none"
+    chromium_healthy = bool(prefer_chromium)
 
     def _call_psi(u: str) -> Optional[dict]:
         try:
@@ -321,12 +434,32 @@ def crawl_office_ekibimiz(
         except TypeError:
             return psi_fetch_fn(u, max(wait_sec, 60))
 
-    ekib_psi = _call_psi(ekibimiz_url)
-    if ekib_psi and isinstance(ekib_psi, dict):
-        ekib_text = json.dumps(ekib_psi, ensure_ascii=False)
-        advisors = extract_userid_links_from_text(ekib_text, origin)
-        (out_dir / "ekibimiz_psi.json").write_text(ekib_text, encoding="utf-8")
-        print(f"  -> PageSpeed JSON'dan {len(advisors)} danışman userId linki bulundu.")
+    if prefer_chromium:
+        print("\n[FAZ 1] /ekibimiz sayfası önce Chromium ile deneniyor...")
+        ch_html, ch_reason = fetch_chromium(ekibimiz_url, timeout_ms=max(wait_sec, 25) * 1000, headless=headless)
+        if ch_html:
+            advisors = extract_userid_links_from_text(ch_html, origin)
+            if advisors:
+                phase1_method = "chromium"
+                (out_dir / "ekibimiz_chromium.html").write_text(ch_html, encoding="utf-8")
+                print(f"  ✓ Chromium başarılı: {len(advisors)} danışman userId linki bulundu.")
+            else:
+                chromium_healthy = False
+                print("  [FALLBACK] Chromium HTML içinde userId bulunamadı -> PageSpeed JSON'a geçiliyor...")
+        else:
+            chromium_healthy = False
+            print(f"  [FALLBACK] Chromium alınamadı ({ch_reason}) -> PageSpeed JSON metoduna geçiliyor...")
+
+    if not advisors:
+        print("\n[FAZ 1 — FALLBACK] /ekibimiz PageSpeed (4 kategori) ile taranıyor...")
+        ekib_psi = _call_psi(ekibimiz_url)
+        if ekib_psi and isinstance(ekib_psi, dict):
+            ekib_text = json.dumps(ekib_psi, ensure_ascii=False)
+            advisors = extract_userid_links_from_text(ekib_text, origin)
+            if advisors:
+                phase1_method = "pagespeed_json"
+            (out_dir / "ekibimiz_psi.json").write_text(ekib_text, encoding="utf-8")
+            print(f"  -> PageSpeed JSON'dan {len(advisors)} danışman userId linki bulundu.")
 
     # Selenium PageSpeed fallback (PSI API kota/boş dönerse)
     if not advisors and selenium_store_fn is not None:
@@ -389,30 +522,44 @@ def crawl_office_ekibimiz(
             page_url = build_advisor_paged_url(adv_url, offset)
             print(f"    [Sayfa {page_no} | offset={offset}] {page_url}")
 
-            psi_data = _call_psi(page_url)
             page_items: Dict[str, Any] = {}
             raw_text_for_paging = ""
 
-            if psi_data and isinstance(psi_data, dict) and "lighthouseResult" in psi_data:
-                page_items = extract_psi_summaries_fn(psi_data) or {}
-                raw_text_for_paging = json.dumps(psi_data, ensure_ascii=False)
-            elif offset == 0 and selenium_store_fn is not None and extract_html_summaries_fn is not None:
-                print(f"    [FALLBACK] Danışman {uid[:10]} sayfa 1 için Selenium PageSpeed...")
-                adv_html = out_dir / f"advisor_{adv_idx}_p1.html"
-                try:
-                    selenium_store_fn(
-                        target_url=page_url,
-                        out_html=str(adv_html),
-                        wait_sec=wait_sec,
-                        headless=headless,
-                        stop_event=stop_event,
-                    )
-                    if adv_html.exists():
-                        raw_text_for_paging = adv_html.read_text(encoding="utf-8", errors="ignore")
-                        for s in extract_html_summaries_fn(adv_html):
-                            page_items[s.listing_id] = s
-                except BaseException as e:
-                    print(f"    [WARN] Danışman fallback hatası: {e}")
+            # 1. Önce Chromium dene (sağlıklıysa)
+            if chromium_healthy:
+                ch_page_html, ch_page_reason = fetch_chromium(
+                    page_url, timeout_ms=max(wait_sec, 25) * 1000, headless=headless
+                )
+                if ch_page_html:
+                    page_items = extract_listings_from_html_text(ch_page_html)
+                    raw_text_for_paging = ch_page_html
+                else:
+                    print(f"    [FALLBACK] Sayfa {page_no} Chromium başarısız ({ch_page_reason}) -> PageSpeed JSON...")
+                    chromium_healthy = False
+
+            # 2. Chromium sonuç vermediyse PageSpeed JSON fallback
+            if not page_items:
+                psi_data = _call_psi(page_url)
+                if psi_data and isinstance(psi_data, dict) and "lighthouseResult" in psi_data:
+                    page_items = extract_psi_summaries_fn(psi_data) or {}
+                    raw_text_for_paging = json.dumps(psi_data, ensure_ascii=False)
+                elif offset == 0 and selenium_store_fn is not None and extract_html_summaries_fn is not None:
+                    print(f"    [FALLBACK] Danışman {uid[:10]} sayfa 1 için Selenium PageSpeed...")
+                    adv_html = out_dir / f"advisor_{adv_idx}_p1.html"
+                    try:
+                        selenium_store_fn(
+                            target_url=page_url,
+                            out_html=str(adv_html),
+                            wait_sec=wait_sec,
+                            headless=headless,
+                            stop_event=stop_event,
+                        )
+                        if adv_html.exists():
+                            raw_text_for_paging = adv_html.read_text(encoding="utf-8", errors="ignore")
+                            for s in extract_html_summaries_fn(adv_html):
+                                page_items[s.listing_id] = s
+                    except BaseException as e:
+                        print(f"    [WARN] Danışman fallback hatası: {e}")
 
             pages_crawled += 1
 
@@ -531,6 +678,7 @@ def crawl_office_ekibimiz(
     report = {
         "office_origin": origin,
         "ekibimiz_url": ekibimiz_url,
+        "phase1_method": phase1_method,
         "total_advisors": len(advisors),
         "total_listings": len(summary_list),
         "all_listing_urls": all_listing_urls,
