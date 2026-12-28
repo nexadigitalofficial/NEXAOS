@@ -2398,12 +2398,12 @@ def _extract_psi_description(raw_text: str) -> str:
     return ""
 
 
-def _psi_api_fetch(target_url: str, timeout: int = 60) -> Optional[dict]:
+def _psi_api_fetch(target_url: str, timeout: int = 60, categories: Optional[List[str]] = None, strategy: str = "desktop") -> Optional[dict]:
     """
     Google PageSpeed Insights v5 API'sini çağırır ve ham JSON'u döner.
     Selenium/tarayıcı gerektirmez — Google'ın kendi altyapısı sayfayı render
     edip fullPageScreenshot (base64 WebP) + nodes (selector→rect eşlemesi)
-    üretir; biz sadece o JSON'u okuruz.
+    ve istenirse seo/accessibility audit linklerini üretir; biz sadece o JSON'u okuruz.
 
     Hata durumunda (kota, ağ, geçersiz key, vs.) None döner — pipeline'ı
     durdurmaz, sadece açıklama best-effort boş kalır.
@@ -2415,12 +2415,15 @@ def _psi_api_fetch(target_url: str, timeout: int = 60) -> Optional[dict]:
         print("    [WARN] PAGESPEED_API_KEY tanımlı değil — PSI API adımı atlanıyor.")
         return None
 
-    params = {
-        "url": target_url,
-        "key": PAGESPEED_API_KEY,
-        "category": "performance",
-        "hl": "tr",
-    }
+    cats = categories or ["performance"]
+    params = [
+        ("url", target_url),
+        ("key", PAGESPEED_API_KEY),
+        ("strategy", strategy or "desktop"),
+        ("hl", "tr"),
+    ]
+    for c in cats:
+        params.append(("category", c))
     try:
         resp = _requests.get(PAGESPEED_API_URL, params=params, timeout=timeout)
     except Exception as exc:

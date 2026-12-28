@@ -283,10 +283,21 @@ def crawl_office_ekibimiz(
     print(f"  Maks Sayfa/D : {max_pages_per_advisor if max_pages_per_advisor > 0 else 'Sınırsız'}")
 
     # ── FAZ 1: /ekibimiz -> PageSpeed JSON -> userId Linklerini Çıkar ─────────
-    print("\n[FAZ 1] /ekibimiz sayfası PageSpeed ile taranıyor...")
+    print("\n[FAZ 1] /ekibimiz sayfası PageSpeed (4 kategori: performance+seo+accessibility+best-practices) ile taranıyor...")
     advisors: List[Dict[str, Any]] = []
 
-    ekib_psi = psi_fetch_fn(ekibimiz_url, max(wait_sec, 60))
+    def _call_psi(u: str) -> Optional[dict]:
+        try:
+            return psi_fetch_fn(
+                u,
+                max(wait_sec, 60),
+                categories=["performance", "seo", "accessibility", "best-practices"],
+                strategy="desktop",
+            )
+        except TypeError:
+            return psi_fetch_fn(u, max(wait_sec, 60))
+
+    ekib_psi = _call_psi(ekibimiz_url)
     if ekib_psi and isinstance(ekib_psi, dict):
         ekib_text = json.dumps(ekib_psi, ensure_ascii=False)
         advisors = extract_userid_links_from_text(ekib_text, origin)
@@ -354,7 +365,7 @@ def crawl_office_ekibimiz(
             page_url = build_advisor_paged_url(adv_url, offset)
             print(f"    [Sayfa {page_no} | offset={offset}] {page_url}")
 
-            psi_data = psi_fetch_fn(page_url, max(wait_sec, 60))
+            psi_data = _call_psi(page_url)
             page_items: Dict[str, Any] = {}
             raw_text_for_paging = ""
 
